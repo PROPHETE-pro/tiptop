@@ -1110,3 +1110,297 @@ DynamicGen 在 video depth、camera pose、camera intrinsics 三类 benchmark �
    - 代表：Embody4D、Kinema4D、VerseCrafter、DynamicVerse。
 
 最大的开放问题仍然是：这些伪 4D 表征是否足够物理可靠，能否在接触、遮挡、非刚体、长期闭环 rollout 中不累积错误。现阶段最有实用价值的路线可能不是纯粹追求更大的视频生成模型，而是把 **显式几何约束、动作结构先验、数据自动化质量控制** 三者结合起来。
+
+---
+
+## 15. 面向 4D world model rollout 的训练/finetune 需求讨论
+
+### 15.1 记录的用户问题
+
+> 现在我想从 4D world model 切入，尝试利用 4DWM 的能力做 rollout。我认为，在 training-free 的设定下的工作都是小打小闹，去做真正有用的东西一定要上手进行训练。你看过这些文章，你觉得从需求、数据支持等方面而言，有什么地方或需求还是目前这些 4D WM 做不好或者没法解决的地方，必须要进行训练或 finetune 才能解决的呢？比如传统第三人称到 egoview 的 gap，第三人称到 embodiment 动作的 gap 等等。
+
+### 15.2 总体判断
+
+如果目标是用 4D world model 做真正可用于机器人决策的 rollout，最值得训练或 finetune 的不是“任意视角生成”本身，而是下面几类能力：
+
+1. 动作条件：给定 candidate action，世界会如何变化。
+2. embodiment 条件：同一个任务意图在不同机器人形态、相机安装、控制空间下如何展开。
+3. 接触条件：夹爪、物体、桌面、遮挡和非刚体动态如何相互作用。
+4. 策略接口：rollout 输出能否被 policy、reward model、verifier 直接使用。
+
+training-free 方法最多能做几何重投影、视角补全、视频修复或弱伪标签生成。一旦进入闭环 rollout，它们缺少因果动作-世界动态，容易变成“好看的视频预测”，而不是“可用于决策的 mental simulator”。
+
+### 15.3 第三人称视频到 egoview / wrist-view 的 gap
+
+这是很现实的切入点。很多机器人数据，尤其 Bridge、DROID、RT-1、OpenX 体系，第三人称视角多；但策略执行时常依赖 wrist camera、head camera 或 ego view。
+
+training-free novel view synthesis 只能解决一部分几何视角转换，解决不了：
+
+- wrist camera 会被机械臂、夹爪、自身结构遮挡；
+- egoview 中物体尺度、接触区域、可见边界和第三人称完全不同；
+- 机器人执行动作时相机随 embodiment 一起运动，视角变化与 action/proprioception 强绑定；
+- 第三人称中可见的物体，在 wrist view 可能不可见，反之亦然；
+- 关键操作细节，例如夹爪是否对齐、接触点是否闭合，通常只在 wrist/ego view 更清楚。
+
+因此这里需要训练一个 **view- and embodiment-conditioned 4D rollout model**。
+
+理想输入：
+
+- 第三人称初始图像或视频；
+- 机器人 URDF 或 embodiment token；
+- wrist/head camera extrinsics；
+- proprioception；
+- candidate action sequence。
+
+理想输出：
+
+- 未来 wrist/egoview RGB-D；
+- 未来 pointmap 或 point tracks；
+- gripper-object contact mask；
+- uncertainty / visibility mask。
+
+可借鉴的论文元素：
+
+- Embody4D：单目到任意视角；
+- Kinema4D：URDF + IK/FK 保证机器人轨迹精确；
+- RoboStereo / X-WAM：RGB-D 4D rollout；
+- Pri4R：3D point tracks 作为训练监督。
+
+但现有论文还没有很好地把 **third-person demonstration -> policy egoview rollout** 做成一个强应用。
+
+### 15.4 第三人称观察到 embodiment action 的 gap
+
+第三人称视频只告诉模型“发生了什么”，不告诉模型“某个具体机器人该怎么动”。这个 gap 比视角 gap 更深，因为它涉及动作空间和 embodiment：
+
+- 不同机器人 morphology 不同；
+- 夹爪宽度、末端位姿、关节限制、速度限制不同；
+- 第三人称视频中的运动可能来自人手或另一种机械臂，不能直接映射到目标机器人；
+- 同样视觉变化可以由多种动作导致，inverse dynamics 本身病态；
+- 真实控制器还有延迟、阻抗、夹爪闭合策略等低层差异。
+
+training-free 方法基本不可能解决这个问题，因为它缺少动作-结果的统计对应关系。需要训练的是 **embodiment-aware inverse / forward 4D dynamics**。
+
+forward rollout 形式：
+
+- 输入：当前 4D scene state、目标机器人 embodiment、action chunk、camera setup。
+- 输出：未来 RGB-D / pointmap、object displacement、contact/grasp state、success likelihood。
+
+inverse action inference 形式：
+
+- 输入：想象出的未来 4D trajectory、当前机器人 embodiment、task instruction。
+- 输出：可执行 action chunk。
+
+MVISTA-4D 的 trajectory latent + residual inverse dynamics 是一个有价值的方向。但进一步可以考虑训练跨 embodiment 的 action latent space：让不同机器人共享“任务级动作意图”，再由 embodiment decoder 转成具体控制。
+
+### 15.5 接触、遮挡、失败动作和 near-miss rollout
+
+很多 4D world model 能生成视觉上合理的结果，但机器人 rollout 真正需要判断：
+
+- 是否发生接触；
+- 是否抓稳；
+- 是否推歪；
+- 夹爪是否穿模；
+- 物体是否滑落；
+- near-miss 是失败还是仍有恢复空间；
+- action 轻微偏差会不会造成完全不同结果。
+
+这些属于 **contact-rich dynamics**，training-free 几何补全很难处理。Kinema4D 强调 near-miss 和失败执行，这是正确方向；但这类能力依赖数据中包含：
+
+- 成功轨迹；
+- 失败轨迹；
+- 接触前后物体运动；
+- gripper-object 相对位姿；
+- force/tactile 信号，如果有会更好；
+- object material、compliance、friction 等隐变量。
+
+真正有用的 4D rollout 不应只输出视频，还应输出：
+
+- contact probability；
+- grasp stability；
+- object pose / point tracks；
+- collision / penetration risk；
+- task success score；
+- uncertainty。
+
+基础视频模型有视觉先验，但没有足够的机器人接触先验，因此这个方向必须通过机器人交互数据 finetune。
+
+### 15.6 长时域 closed-loop rollout 的误差累积
+
+很多论文生成 49 帧或 81 帧，看起来已经较长，但机器人策略 rollout 是闭环过程：
+
+1. policy 输出 action；
+2. world model rollout；
+3. policy 根据 imagined observation 再输出 action；
+4. 多轮循环。
+
+这里会出现严重误差累积：
+
+- 几何漂移；
+- 物体尺度漂移；
+- 接触状态漂移；
+- 机器人自身状态和视觉状态不一致；
+- 小错误在几轮后变成完全错误的世界。
+
+training-free 方法无法学习这种 closed-loop distribution。必须用包含多步交互的数据训练，尤其是：
+
+- action-conditioned chunks；
+- autoregressive rollout；
+- re-observation correction；
+- uncertainty-aware belief update。
+
+AW4RE 的 evidence-backed / unsupported 区域分离很有启发：机器人 rollout 也应该输出“哪些区域是模型有证据的，哪些是幻觉补全的”。否则策略会过度相信 hallucinated future。
+
+### 15.7 几何表征和策略接口之间的 gap
+
+很多 4D world model 输出 RGB video 或 RGB-D video，但策略真正需要的可能不是视频，而是：
+
+- 目标物体 6D pose；
+- affordance；
+- grasp candidates；
+- object point tracks；
+- collision-free regions；
+- success/failure score；
+- subgoal state；
+- uncertainty map。
+
+如果只训练视频生成，policy 还要再从视频中解析这些信息，链路很长、误差很大。
+
+所以值得训练的不是单纯 video model，而是 **rollout + task-relevant head**：
+
+- RGB-D head；
+- pointmap head；
+- object track head；
+- contact head；
+- success head；
+- reward head；
+- action-consistency head。
+
+Pri4R 的启发是：3D point tracks 作为 privileged supervision，可能比直接生成 RGB 更能帮助策略学习。对 rollout 来说，也可以用 point tracks 或 object-centric 4D state 作为核心监督，而不是只追求视频质量。
+
+### 15.8 数据支持方面的主要缺口
+
+#### 15.8.1 Paired third-person + egoview/wrist-view + action 数据
+
+这类数据用于训练第三人称到策略视角的 4D 转换。理想数据应同步包含：
+
+- third-person RGB-D；
+- wrist/ego RGB-D；
+- robot proprioception；
+- action chunk；
+- camera extrinsics；
+- task language；
+- success/failure label。
+
+这类数据直接对应 third-person to egoview gap。
+
+#### 15.8.2 Cross-embodiment action-conditioned 4D 数据
+
+这类数据用于解决第三人称观察到 embodiment action 的 gap。理想数据应包含：
+
+- 多种机器人；
+- URDF / kinematic chain；
+- 同类任务在不同机器人上的执行；
+- end-effector trajectory；
+- joint action；
+- object 4D trajectory。
+
+这类数据可以训练 embodiment-conditioned rollout model，让模型知道同一个 task intention 在不同 embodiment 下如何导致不同视觉/几何结果。
+
+#### 15.8.3 Failure-rich manipulation 数据
+
+现有 imitation 数据成功轨迹偏多，但 rollout 用于决策时，最重要的是识别坏 action。需要收集：
+
+- failed grasps；
+- near-miss；
+- collision；
+- slipping；
+- occluded failure；
+- recovery attempts；
+- human/robot interventions。
+
+没有这类数据，world model 很容易 optimistic hallucination：把不合理 action 也生成成成功结果。
+
+#### 15.8.4 Contact / force / tactile 对齐数据
+
+纯视觉 4D 对接触理解不够。如果能有：
+
+- tactile image；
+- force torque；
+- gripper current；
+- contact event labels；
+- object pose tracking；
+
+就可以训练更可靠的 contact-aware rollout。
+
+### 15.9 最有价值的研究切入点
+
+#### 方向一：Third-person-to-egoview 4D rollout for policy learning
+
+目标：把大量第三人称机器人数据转成策略可用的 ego/wrist rollout 数据。
+
+模型：
+
+- 输入 third-person observation + action/proprio + camera/URDF；
+- 输出 future wrist/egoview RGB-D + pointmap + contact mask。
+
+价值：
+
+- 直接解决数据视角不匹配；
+- 能把已有大规模第三人称数据变成 VLA/policy 可训练数据；
+- 比单纯 novel view generation 更贴近机器人需求。
+
+#### 方向二：Embodiment-conditioned action rollout
+
+目标：给定机器人 embodiment 和 candidate action，预测未来 4D 世界。
+
+模型：
+
+- 输入 initial RGB-D/pointmap + URDF + proprio + action chunk；
+- 输出 future RGB-D/pointmap/object tracks/success score。
+
+价值：
+
+- 可用于 test-time action verification；
+- 可用于 model-based RL；
+- 可用于 synthetic data generation；
+- 可解决“第三人称观察到具体机器人动作”的 gap。
+
+#### 方向三：Failure-aware 4D mental simulator
+
+目标：不只是生成成功未来，而是判断动作会不会失败。
+
+模型输出：
+
+- future 4D state；
+- success probability；
+- contact / collision / slip；
+- uncertainty；
+- recoverability。
+
+价值：
+
+- 对真实机器人部署最有用；
+- 比生成漂亮视频更容易体现 4D world model 的决策价值；
+- 当前论文普遍做得不够。
+
+### 15.10 简洁结论
+
+training-free 4D 方法适合做：
+
+- 视角补全；
+- 几何重投影；
+- video reshooting；
+- 数据预处理；
+- weak pseudo-label。
+
+但如果目标是机器人 rollout，必须训练/finetune 的能力是：
+
+1. 动作导致世界如何变化；
+2. 某个 embodiment 如何执行这个动作；
+3. 第三人称视觉如何变成策略真实可见的 egoview/wrist-view；
+4. 接触、失败、遮挡和恢复如何发生；
+5. rollout 输出如何服务策略，而不只是生成视频。
+
+可以把一个有潜力的研究题目表述为：
+
+> 训练一个 embodiment-aware、view-transferable、failure-aware 的 4D rollout model，把第三人称机器人数据转化为目标机器人 egoview/wrist-view 下的动作条件未来，并输出策略可用的几何、接触和成功信号。
